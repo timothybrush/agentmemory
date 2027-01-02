@@ -247,6 +247,33 @@ describe("HybridSearch", () => {
     );
   });
 
+  it("loads only the ranked prefix needed by the caller after diversifying sessions", async () => {
+    for (let i = 0; i < 25; i++) {
+      const obs = makeObs({ id: `obs_${i}`, sessionId: i < 5 ? "busy" : `ses_${i}` });
+      bm25.add(obs);
+      await kv.set(KV.observations(obs.sessionId), obs.id, obs);
+    }
+
+    const hybrid = new HybridSearch(bm25, null, null, kv as never, 0.4, 0.6, 0, false);
+    const ranked = await hybrid.search("auth", 25);
+    const reads = vi.spyOn(kv, "get");
+    for (const [candidateWindow, expected] of [[undefined, 5], [10, 10], [20, 20], [25, 20]] as const) {
+      reads.mockClear();
+      const request = { candidateWindow };
+      const results = await hybrid.search("auth", 5, "all", undefined, request);
+      expect(request).toMatchObject({ candidateCount: 25 });
+      expect(results).toEqual(ranked.slice(0, expected));
+      expect(reads.mock.calls.map(([, id]) => id)).toEqual(results.map(r => r.observation.id));
+    }
+
+    const stale = ranked[0].observation;
+    await kv.delete(KV.observations(stale.sessionId), stale.id);
+    await kv.set(KV.memories, stale.id, { isLatest: false });
+    reads.mockClear();
+    expect(await hybrid.search("auth", 1)).toEqual(ranked.slice(1, 2));
+    expect(reads.mock.calls.length).toBeLessThanOrEqual(21); // Original 20 reads plus the stale memory lookup.
+  });
+
   it("respects limit parameter", async () => {
     for (let i = 0; i < 10; i++) {
       const obs = makeObs({

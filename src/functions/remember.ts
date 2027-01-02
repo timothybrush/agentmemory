@@ -31,6 +31,14 @@ export function memoryTitleFromContent(content: string): string {
   return safeSlice(content, 80);
 }
 
+async function loadCandidates(kv: StateKV, ids: Set<string>): Promise<Memory[]> {
+  const loaded = await Promise.all(
+    [...ids].filter(id => id.startsWith("mem_")).map(id =>
+      kv.get<Memory>(KV.memories, id).catch(() => null)),
+  );
+  return loaded.filter((m): m is Memory => m !== null);
+}
+
 export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction("mem::remember", 
     async (data: {
@@ -83,18 +91,22 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
 
       const { memory, supersededId, nearMatch, expectedRevision } = await withKeyedLock("mem:remember", async () => {
         const idx = getSearchIndex();
+        const scope = { project, agentId: callAgentId };
+        const eligible = (m: Memory) => m.isLatest !== false && sharesMemoryScope(m, scope);
         let candidateMemories: Memory[];
         try {
           if (isMemoryIndexReady() && idx.size > 0) {
-            // Distinct variants can outrank a repeat. Check content fingerprints first,
-            // but still verify the stored text, scope and latest flag for every candidate.
-            const ids = new Set(idx.memoryContentCandidates(data.content));
-            for (const hit of idx.search(data.content, 50, "memory")) ids.add(hit.obsId);
-            const loaded = await Promise.all(
-              [...ids].filter(id => id.startsWith("mem_")).map(id =>
-                kv.get<Memory>(KV.memories, id).catch(() => null)),
-            );
-            candidateMemories = loaded.filter((m): m is Memory => m !== null);
+            const fingerprints = new Set(idx.memoryContentCandidates(data.content));
+            candidateMemories = fingerprints.size ? await loadCandidates(kv, fingerprints) : [];
+            // Fingerprint candidates come first. A verified repeat always supersedes
+            // before any ranked candidate, even when it falls outside the top 50.
+            if (!candidateMemories.some(m => eligible(m) && m.content === data.content)) {
+              const ranked = new Set<string>();
+              for (const { obsId } of idx.search(data.content, 50, "memory")) {
+                if (!fingerprints.has(obsId)) ranked.add(obsId);
+              }
+              candidateMemories.push(...await loadCandidates(kv, ranked));
+            }
           } else {
             candidateMemories = await collectAll<Memory>(kv, KV.memories);
           }
@@ -113,8 +125,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         let nearMatch: { id: string; title: string; similarity: number } | undefined;
         const lowerContent = data.content.toLowerCase();
         for (const existing of candidateMemories) {
-          if (existing.isLatest === false) continue;
-          if (!sharesMemoryScope(existing, { project, agentId: callAgentId })) continue;
+          if (!eligible(existing)) continue;
           const similarity = jaccardSimilarity(
             lowerContent,
             existing.content.toLowerCase(),

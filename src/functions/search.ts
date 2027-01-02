@@ -1278,7 +1278,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
       // Legacy entries and session-derived scopes still need post-ranking checks.
       const scopeAccepts = idx.scopeFilter(projectFilter, filterAgentId)
       const accepts =
-        scopeAccepts || excludeSet || createdBeforeMs !== undefined
+        excludeSet || createdBeforeMs !== undefined
           ? (id: string): boolean => {
               if (excludeSet?.has(id)) return false
               if (scopeAccepts && !scopeAccepts(id)) return false
@@ -1288,7 +1288,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
               }
               return true
             }
-          : undefined
+          : scopeAccepts
       const filtering = !!(projectFilter || cwdFilter || filterAgentId || excludeSet || createdBeforeMs !== undefined)
       let fetchLimit = filtering ? Math.max(effectiveLimit * 10, 100) : Math.max(effectiveLimit * 4, effectiveLimit + 20)
       const question = targetLayer === "memory" && effectiveLimit > 1 && !currentEmbeddingProvider && process.env.RERANK_ENABLED !== "true"
@@ -1353,16 +1353,22 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
           : {}),
       }
       if (window > hybridLimit) hybridRequest.candidateWindow = window
+      if (filtering) hybridRequest.firstBatchSize = window
       let enriched: SearchResult[] = []
+      let batchSize = 0
       let useHybridRanker = hybridRanker !== null
       const searchKeyword = () => hybridRequest.literalFallback
         ? idx.searchLiteralFallback(query, fetchLimit, targetLayer, accepts)
         : idx.search(query, fetchLimit, targetLayer, accepts)
       while (true) {
-        hybridRequest.candidateCount = undefined
+        const loadMore = hybridRequest.loadMore
+        if (loadMore) hybridRequest.loadMore = undefined
+        else hybridRequest.candidateCount = undefined
         if (useHybridRanker && hybridRanker) {
           try {
-            const hybrid = await hybridRanker(query, hybridLimit, targetLayer, authorizeGraph, hybridRequest)
+            const hybrid = loadMore
+              ? await loadMore()
+              : await hybridRanker(query, hybridLimit, targetLayer, authorizeGraph, hybridRequest)
             results = hybrid.map((r) => ({
               obsId: r.observation.id,
               sessionId: r.sessionId,
@@ -1371,6 +1377,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
               layer: r.layer,
             }))
           } catch (err) {
+            hybridRequest.loadMore = undefined
             hybridRequest.candidateCount = undefined
             logger.warn("hybrid ranking failed", {
               error: err instanceof Error ? err.message : String(err),
@@ -1383,8 +1390,12 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
           results = searchKeyword()
         }
 
-        enriched = []
-        let batchSize = Math.min(10, window)
+        if (!loadMore) {
+          enriched = []
+          batchSize = Math.min(10, window)
+        } else if (!enriched.length && results.length) {
+          batchSize = results.length
+        }
         for (let offset = 0; offset < Math.min(results.length, fetchLimit) && enriched.length < window;) {
           const batch = results.slice(offset, Math.min(offset + batchSize, fetchLimit))
           offset += batch.length
@@ -1446,6 +1457,8 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
           }
           batchSize = Math.min(10, Math.max(window - enriched.length, batchSize * 2))
         }
+        // Exhaust this ranking before widening the pool or trying a literal fallback.
+        if (enriched.length < window && hybridRequest.loadMore) continue
         const candidateLimit = useHybridRanker ? hybridLimit : fetchLimit
         if (enriched.length >= effectiveLimit || (hybridRequest.candidateCount ?? results.length) < candidateLimit || fetchLimit >= MAX_CANDIDATES) {
           if (!filtering || enriched.length > 0 || !idx.canSearchLiteralFallback(query)) break
@@ -1459,6 +1472,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
         }
         fetchLimit = Math.min(fetchLimit * 2, MAX_CANDIDATES)
         hybridLimit = fetchLimit
+        hybridRequest.firstBatchSize = undefined
       }
 
       if (question) enriched = rankLinkedMemories(question, enriched).slice(0, effectiveLimit)

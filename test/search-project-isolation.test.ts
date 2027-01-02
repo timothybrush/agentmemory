@@ -246,6 +246,45 @@ describe.each(["keyword", "hybrid", "hybrid-fallback"] as const)(
     });
 
     if (ranking === "hybrid") {
+      it("loads a scoped page first and resumes the same ranking only on a stored owner mismatch", async () => {
+        const index = getSearchIndex();
+        for (let i = 0; i < 125; i++) {
+          const observation = {
+            id: `obs_${i}`, sessionId: `ses_${i}`, agentId: "agent-a", timestamp,
+            title: "isolation", narrative: "isolation", type: "other" as const,
+            concepts: [], files: [], facts: [], importance: 5,
+          };
+          index.add(observation);
+          put(KV.observations(observation.sessionId), observation.id, observation);
+        }
+        const get = vi.fn(async (scope: string, id: string) => records.get(scope)?.get(id) ?? null);
+        const hybrid = new HybridSearch(index, null, null, { get } as never, 0.4, 0.6, 0, false);
+        const ranker = vi.fn(hybrid.search.bind(hybrid));
+        setHybridRanker(ranker);
+        const ranked = await hybrid.search("isolation", 125, "observation");
+        const ids = ranked.map(hit => hit.observation.id);
+        const args = { project: undefined, targetLayer: "observation", agentId: "agent-a", limit: 5 };
+        get.mockClear();
+        expect(await recall(args)).toEqual(ids.slice(0, 5));
+        expect(get.mock.calls.map(([, id]) => id)).toEqual(ids.slice(0, 5));
+
+        const stale = ranked[1].observation;
+        put(KV.observations(stale.sessionId), stale.id, { ...stale, agentId: "agent-b" });
+        get.mockClear();
+        expect(await recall(args)).toEqual([ids[0], ...ids.slice(2, 6)]);
+        expect(get.mock.calls.map(([, id]) => id)).toEqual(ids.slice(0, 15));
+        expect(ranker.mock.calls.map(call => call[1])).toEqual([100, 100]);
+
+        for (const { observation } of ranked.slice(0, 100)) {
+          put(KV.observations(observation.sessionId), observation.id, { ...observation, agentId: "agent-b" });
+        }
+        get.mockClear();
+        ranker.mockClear();
+        expect(await recall(args)).toEqual(ids.slice(100, 105));
+        expect(ranker.mock.calls.map(call => call[1])).toEqual([100, 200]);
+        expect(get.mock.calls.map(([, id]) => id)).toEqual([...ids.slice(0, 100), ...ids]);
+      });
+
       it("deepens a shortened hybrid response when candidateCount still fills the window", async () => {
         const foreign = addMemory({ id: "mem_foreign", project: "project-b" });
         const matching = addMemory({ id: "mem_matching", project: "project-a" });

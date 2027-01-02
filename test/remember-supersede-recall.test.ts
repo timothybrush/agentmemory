@@ -71,13 +71,33 @@ describe("mem::remember supersession and recall hygiene", () => {
       expect(shortlist).toHaveLength(50);
       expect(shortlist.map(hit => hit.obsId)).not.toContain(firstId);
 
+      const lookup = vi.spyOn(index, "search");
+      const read = vi.spyOn(kv, "get");
       const repeat = await sdk.trigger("mem::remember", { content }) as { memory: { id: string } };
+      expect(lookup).not.toHaveBeenCalled();
+      expect(read.mock.calls.filter(([scope]) => scope === KV.memories)).toEqual([[KV.memories, firstId]]);
       expect(repeat.memory).toMatchObject({ version: 2, recurrence: 2, parentId: firstId, supersedes: [firstId] });
       expect(await kv.get(KV.memories, firstId)).toMatchObject({ isLatest: false });
       expect(await sdk.trigger("mem::remember", { content })).toMatchObject({
         memory: { version: 3, recurrence: 3, supersedes: [repeat.memory.id] },
       });
       expect(index.size).toBe(56);
+    });
+
+    it("ranks once without rereading an exact match owned by another agent", async () => {
+      const { sdk, kv, index, firstId } = await setupWithIndexedMemory(sharedOpening.trim());
+      const content = sharedOpening + "now";
+      const other = await sdk.trigger("mem::remember", { content, agentId: "other" }) as { memory: { id: string } };
+      const lookup = vi.spyOn(index, "search");
+      const read = vi.spyOn(kv, "get");
+
+      const saved = await sdk.trigger("mem::remember", { content });
+
+      expect(saved).toMatchObject({ memory: { version: 2, supersedes: [firstId] } });
+      expect(lookup).toHaveBeenCalledExactlyOnceWith(content, 50, "memory");
+      expect(read.mock.calls.filter(([scope]) => scope === KV.memories)).toEqual([
+        [KV.memories, other.memory.id], [KV.memories, firstId],
+      ]);
     });
 
     it("supersedes a near-duplicate that observations crowd out of the top 50", async () => {

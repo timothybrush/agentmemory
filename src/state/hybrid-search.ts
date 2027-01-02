@@ -51,6 +51,8 @@ export interface HybridSearchRequest {
   accepts?: (obsId: string) => boolean;
   candidateCount?: number;
   candidateWindow?: number;
+  firstBatchSize?: number;
+  loadMore?: () => Promise<HybridSearchResult[]>;
   graphSkipped?: boolean;
   graphSpentMs?: number;
   rerankDeadline?: number;
@@ -158,6 +160,7 @@ export class HybridSearch {
     applyReranking = true,
     request?: HybridSearchRequest,
   ): Promise<HybridSearchResult[]> {
+    if (request?.loadMore) request.loadMore = undefined;
     const retrievalLimit = this.rerankEnabled ? Math.max(limit, 20) : limit;
     const poolLimit = Math.max(retrievalLimit * 2, MIN_FUSION_POOL);
     if (request?.literalFallback === "bm25") {
@@ -319,12 +322,32 @@ export class HybridSearch {
         (a.obsId < b.obsId ? -1 : a.obsId > b.obsId ? 1 : 0),
     );
     if (request) request.candidateCount = ranked.length;
-    const retrievalDepth = Math.max(limit, 20);
     this.diversifyBySession(ranked);
-    const enriched = await this.enrichResults(ranked, retrievalDepth);
 
-    // Linked recall can inspect the already enriched tail without widening graph search or fusion.
-    const outputLimit = Math.max(limit, request?.candidateWindow ?? 0);
+    // Only reranking and linked recall can use the tail of the ranked window.
+    const retrievalDepth = Math.max(limit, 20);
+    const outputLimit = applyReranking ? Math.max(limit, request?.candidateWindow ?? 0) : limit;
+    if (!this.rerankEnabled && outputLimit >= 0) {
+      const depth = Math.trunc(Math.min(outputLimit, retrievalDepth));
+      let width = Math.trunc(request?.firstBatchSize ?? 0);
+      if (applyReranking && request && width > 0 && width < depth && width < ranked.length) {
+        let offset = 0;
+        let remaining = depth;
+        const loadMore = async (): Promise<HybridSearchResult[]> => {
+          const end = offset + Math.min(width, remaining);
+          const batch = await this.enrichBatch(ranked.slice(offset, end));
+          offset = end;
+          // Missing rows do not consume the original live-result window.
+          remaining -= batch.length;
+          width *= 2;
+          request.loadMore = remaining > 0 && offset < ranked.length ? loadMore : undefined;
+          return batch;
+        };
+        return loadMore();
+      }
+      return this.enrichResults(ranked, depth, retrievalDepth);
+    }
+    const enriched = await this.enrichResults(ranked, retrievalDepth);
     return applyReranking ? this.rerankResults(query, enriched, outputLimit, request) : enriched.slice(0, limit);
   }
 
@@ -438,15 +461,18 @@ export class HybridSearch {
     for (const r of overflow) results[next++] = r;
   }
 
-  private async enrichResults(results: FusionHit[], limit: number): Promise<HybridSearchResult[]> {
-    const enriched: HybridSearchResult[] = [];
-    let next = 0;
-    while (next < results.length && enriched.length < limit) {
-      const batch = results.slice(next, next + limit);
-      next += batch.length;
-      enriched.push(...(await this.enrichBatch(batch)));
+  private async enrichResults(results: FusionHit[], limit: number, backfillSize = limit): Promise<HybridSearchResult[]> {
+    const requested = Math.trunc(limit);
+    if (!results.length || !(requested > 0)) return [];
+    const width = Math.trunc(backfillSize);
+    let next = requested;
+    const enriched = await this.enrichBatch(results.slice(0, next));
+    while (next < results.length && enriched.length < requested) {
+      const end = next < width ? width : next + width;
+      enriched.push(...(await this.enrichBatch(results.slice(next, end))));
+      next = end;
     }
-    return enriched.slice(0, limit);
+    return enriched.length > limit ? enriched.slice(0, limit) : enriched;
   }
 
   private async enrichBatch(sliced: FusionHit[]): Promise<HybridSearchResult[]> {

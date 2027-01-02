@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SearchIndex } from "../src/state/search-index.js";
 import type { CompressedObservation } from "../src/types.js";
 
@@ -70,6 +70,53 @@ describe("search posting frequencies", () => {
     expect(index.serialize()).toBe(saved);
     expect(revision.isCurrent()).toBe(true);
     revision.release();
+  });
+
+  it("uses each document's highest completion frequency without changing tie order", () => {
+    const index = new SearchIndex({ indexType: false });
+    index.add(row("a", "cobalt coral coral coral corner corner"));
+    index.add(row("b", "cobalt cobalt cobalt silver silver silver"));
+    index.add(row("c", "coral coral coral nickel nickel nickel"));
+    const saved = index.serialize();
+    const hits = index.search("co");
+    expect(hits.map(hit => hit.obsId)).toEqual(["a", "b", "c"]);
+    expect(new Set(hits.map(hit => hit.score)).size).toBe(1);
+    expect(index.search("cobalt")[0].obsId).toBe("b");
+    expect(index.serialize()).toBe(saved);
+  });
+
+  it("checks local scopes directly and respects a different index's scope by ID", () => {
+    const index = new SearchIndex();
+    const other = new SearchIndex();
+    for (const id of ["one", "two"]) {
+      index.add(row(id, "cobalt coral"), "observation", id);
+      other.add(row(id, "cobalt coral"), "observation", id === "one" ? "two" : "one");
+    }
+    const get = vi.spyOn(index["entries"], "get");
+    try {
+      for (const query of ["co", "cobalt", "cobalt coral"]) {
+        expect(index.search(query, 1, "all", index.scopeFilter("one"))[0].obsId).toBe("one");
+        expect(index.search(query, 1, "all", other.scopeFilter("one"))[0].obsId).toBe("two");
+      }
+      expect(get).not.toHaveBeenCalled();
+    } finally {
+      get.mockRestore();
+    }
+  });
+
+  it("invalidates a revision without orphaning postings or the content fingerprint", () => {
+    const index = new SearchIndex();
+    index.add(row("mem_a", "cobalt"), "memory");
+    const revision = index.watchRevision("mem_a");
+    index.invalidateRevision("mem_a");
+    expect(revision.isCurrent()).toBe(false);
+    revision.release();
+    expect([...index.memoryContentCandidates("cobalt")]).toEqual(["mem_a"]);
+    index.add(row("mem_a", "copper"), "memory");
+    expect([...index.memoryContentCandidates("cobalt")]).toEqual([]);
+    expect(index.search("cobalt")).toEqual([]);
+    index.remove("mem_a");
+    expect(index.serialize()).toBe(new SearchIndex().serialize());
   });
 
   it("round trips an empty reverse list alongside searchable documents", () => {
